@@ -1,0 +1,94 @@
+# Secret Management Demo — hardcoded vs. Vault KV vs. Vault dynamic secrets.
+#
+# Bring it up with:   make up            (defaults to SECRET_MODE=hardcoded)
+# Flip the app's mode: make hardcoded | make kv | make dynamic
+#
+# Everything is disposable: `make down` removes containers AND volumes.
+
+services:
+  # ---------------------------------------------------------------------------
+  # Postgres: the "database" the web app reads customer records from.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: docker.io/library/postgres:16
+    container_name: sm-postgres
+    environment:
+      POSTGRES_DB: demoapp
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d demoapp"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # ---------------------------------------------------------------------------
+  # Vault ENTERPRISE: dev-mode server (in-memory, auto-unsealed, root = "root").
+  # Runs locally, so it can reach Postgres for the dynamic secrets engine.
+  # Enterprise needs a license even in dev mode — set VAULT_LICENSE in .env
+  # (gitignored). See .env.example. Fine for a demo — never for production.
+  # ---------------------------------------------------------------------------
+  vault:
+    image: docker.io/hashicorp/vault-enterprise:1.21.9-ent
+    container_name: sm-vault
+    cap_add:
+      - IPC_LOCK
+    ports:
+      - "8200:8200"
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+      VAULT_LICENSE: ${VAULT_LICENSE:-}
+    command: ["server", "-dev", "-dev-root-token-id=root", "-dev-listen-address=0.0.0.0:8200"]
+
+  # ---------------------------------------------------------------------------
+  # One-shot job: configures Vault (KV secret, DB secrets engine, policies,
+  # AppRole) once Vault + Postgres are reachable, then exits.
+  # ---------------------------------------------------------------------------
+  vault-setup:
+    image: docker.io/hashicorp/vault-enterprise:1.21.9-ent
+    container_name: sm-vault-setup
+    # Enterprise image runs as the non-root 'vault' user; run this one-shot as
+    # root so it can write role_id/secret_id to the shared /creds volume.
+    user: "0:0"
+    depends_on:
+      - vault
+      - postgres
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: root
+    volumes:
+      - ./vault:/vault/config:ro
+      - approle-creds:/creds
+    entrypoint: ["/bin/sh", "/vault/config/setup.sh"]
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # The web app. SECRET_MODE decides how it gets its DB credential.
+  # ---------------------------------------------------------------------------
+  app:
+    build:
+      context: ./app
+    container_name: sm-app
+    depends_on:
+      - postgres
+      - vault
+    environment:
+      SECRET_MODE: ${SECRET_MODE:-hardcoded}
+      DB_HOST: postgres
+      DB_NAME: demoapp
+      # --- Mode 1 (hardcoded): the sin. Also greppable in app/app.py. ---------
+      DB_USER: app_static
+      DB_PASSWORD: "Sup3rSecretProdDB!"
+      # --- Modes 2 & 3 talk to Vault ----------------------------------------
+      VAULT_ADDR: http://vault:8200
+    ports:
+      - "8080:8080"
+    volumes:
+      - approle-creds:/creds
+
+volumes:
+  approle-creds:
